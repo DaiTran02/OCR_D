@@ -113,7 +113,7 @@ def load_settings() -> dict[str, Any]:
         "OCR_MAX_TOKENS": parse_int_env("OCR_MAX_TOKENS", default=3072, minimum=256),
         "OCR_REPETITION_PENALTY": parse_float_env("OCR_REPETITION_PENALTY", default=1.05, minimum=0.0),
         "OCR_TIMEOUT": parse_int_env("OCR_TIMEOUT", default=180, minimum=10),
-        "ENABLE_EMBEDDED_TEXT": parse_bool_env("ENABLE_EMBEDDED_TEXT", default=True),
+        "ENABLE_EMBEDDED_TEXT": parse_bool_env("ENABLE_EMBEDDED_TEXT", default=False),
     }
 
     required = ["PADDLE_API_URL", "MODEL_NAME"]

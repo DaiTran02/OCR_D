@@ -10,9 +10,9 @@ Dự án tích hợp đầy đủ **full pipeline `PaddleOCR-VL-1.8`** (`PP-DocL
 
 ```mermaid
 flowchart TD
-  inFile["PDF / Ảnh đầu vào<br/>(Batch input/ hoặc API POST /ocr)"] --> embedded{"PDF có lớp text<br/>nhúng sạch?<br/>(ENABLE_EMBEDDED_TEXT)"}
-  embedded -->|Có - toàn trang| directText["Trích xuất text trực tiếp<br/>bằng pdftotext (0ms OCR)"]
-  embedded -->|Không / Trang scan| mode{"OCR_MODE<br/>trong .env"}
+  inFile["PDF / Ảnh đầu vào<br/>(Batch input/ hoặc API POST /ocr)"] --> embedded{"ENABLE_EMBEDDED_TEXT=true<br/>& PDF điện tử sạch?<br/>(mặc định false)"}
+  embedded -->|Có| directText["Trích xuất text trực tiếp<br/>bằng pdftotext (0ms OCR)"]
+  embedded -->|Không - mặc định| mode{"OCR_MODE<br/>trong .env"}
 
   mode -->|"doc_parser_v18 (mặc định)"| layout["PP-DocLayoutV4 (GPU local)<br/>• Phát hiện vùng: chữ, bảng, con dấu, công thức<br/>• Nắn phẳng biến dạng tứ giác (use_layout_deform)<br/>• Xếp thứ tự đọc nhiều cột (D²RO)"]
   layout --> vllmOcr["vLLM Server (:8118) — PaddleOCR-VL-1.8<br/>Nhận diện song song các block (PADDLE_VL_MAX_CONCURRENCY)<br/>theo đúng Task Prompt: OCR / Table / Seal / Formula"]
@@ -220,7 +220,7 @@ MAX_IMAGE_SIDE=2048
 MAX_PAGE_WORKERS=4
 OCR_MAX_TOKENS=3072
 OCR_REPETITION_PENALTY=1.05
-ENABLE_EMBEDDED_TEXT=true           # bỏ qua OCR cho PDF điện tử có sẵn lớp text UTF-8 sạch
+ENABLE_EMBEDDED_TEXT=false          # mặc định false: luôn chạy OCR thật (tránh đọc nhầm lớp OCR ẩn chất lượng thấp của máy scan/NAPS2)
 
 # --- HTTP API ---
 API_HOST=0.0.0.0
