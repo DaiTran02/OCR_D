@@ -11,9 +11,9 @@ from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from PIL import Image, ImageSequence, UnidentifiedImageError
 
-from main import convert_pdf_to_images, process_images
-from ollama_correct import correct_markdown_text
-from utils import load_settings, setup_logging
+from src.main import convert_pdf_to_images, process_images
+from src.ollama_correct import correct_markdown_text
+from src.utils import load_settings, setup_logging
 
 
 setup_logging()

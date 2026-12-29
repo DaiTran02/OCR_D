@@ -305,3 +305,22 @@ sudo firewall-cmd --reload
 If you change `API_PORT`, open that port in the firewall instead of 8000 and run `sudo systemctl restart ocr-api.service`.
 
 Set `API_KEY` in `.env` before opening the port beyond your internal network. If a reverse proxy such as nginx sits in front, raise its body size and read timeout (for example `client_max_body_size 50m;` and `proxy_read_timeout 1800s;`), or long PDFs will be cut off.
+
+# Intall via python CLI:
+
+python -m venv .venv_vlm && source .venv_vlm/bin/activate
+pip install -U "paddleocr[doc-parser]"
+paddleocr install_genai_server_deps vllm
+
+paddleocr genai_server \
+  --model_name PaddleOCR-VL-1.5-0.9B \
+  --backend vllm \
+  --port 9991 \
+  --backend_config <(cat <<'EOF'
+gpu-memory-utilization: 0.3
+max-model-len: 4096
+max-num-batched-tokens: 8192
+EOF
+)
+
+use max num if you have limit VRAM
