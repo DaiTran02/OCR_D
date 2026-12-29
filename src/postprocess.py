@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+from html.parser import HTMLParser
+from io import BytesIO
 import os
 import re
 import time
 from functools import lru_cache
 from pathlib import Path
 
-import torch
 from docx import Document
-from docx.enum.text import WD_LINE_SPACING
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml.ns import qn
 from docx.shared import Cm, Mm, Pt
 from ftfy import fix_text
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, pipeline
 
-from utils import is_runaway_ocr_text
+try:
+    from src.utils import is_runaway_ocr_text
+except ImportError:
+    from utils import is_runaway_ocr_text
 
 
 CORRECTION_MODEL_NAME = "bmd1905/vietnamese-correction-v2"
@@ -30,6 +33,8 @@ CORRECTION_BATCH_SIZE = 16
 
 
 def get_inference_device() -> int:
+    import torch
+
     if torch.cuda.is_available():
         gpu_name = torch.cuda.get_device_name(0)
         print(f"[postprocess] Using GPU: {gpu_name}")
@@ -40,6 +45,8 @@ def get_inference_device() -> int:
 
 def _quantize_cpu_model(model):
     """Int8 dynamic quantization. About 6x faster than fp32 on this CPU."""
+    import torch
+
     try:
         return torch.quantization.quantize_dynamic(
             model,
@@ -53,6 +60,9 @@ def _quantize_cpu_model(model):
 
 @lru_cache(maxsize=1)
 def load_corrector():
+    import torch
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, pipeline
+
     device = get_inference_device()
     if device < 0:
         torch.set_num_threads(os.cpu_count() or 4)
@@ -253,8 +263,84 @@ def _apply_run_font(run, size_pt: int, bold: bool = False) -> None:
     run._element.rPr.rFonts.set(qn("w:eastAsia"), "Times New Roman")
 
 
-def write_docx(markdown_path: Path, docx_path: Path) -> None:
-    """Write the cleaned Markdown as a Word document (.docx)."""
+class _SimpleHTMLTableParser(HTMLParser):
+    """Parse PaddleOCR-VL HTML <table> blocks into a 2D list of cell texts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._current_row: list[str] | None = None
+        self._current_cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        if t == "tr":
+            self._current_row = []
+        elif t in ("td", "th") and self._current_row is not None:
+            self._current_cell = []
+        elif t == "br" and self._current_cell is not None:
+            self._current_cell.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._current_row is not None and self._current_cell is not None:
+            self._current_row.append("".join(self._current_cell).strip())
+            self._current_cell = None
+        elif t == "tr" and self._current_row is not None:
+            if any(cell for cell in self._current_row):
+                self.rows.append(self._current_row)
+            self._current_row = None
+
+    def handle_data(self, data: str) -> None:
+        if self._current_cell is not None:
+            self._current_cell.append(data)
+
+
+_HTML_TAG_STRIP = re.compile(r"<[^>]+>")
+_CENTER_DIV_PATTERN = re.compile(
+    r"^<div[^>]*text-align\s*:\s*center[^>]*>(.*)</div>$",
+    flags=re.IGNORECASE,
+)
+
+
+def _add_word_table(document: Document, rows: list[list[str]]) -> None:
+    if not rows:
+        return
+    col_count = max(len(r) for r in rows)
+    if col_count == 0:
+        return
+    table = document.add_table(rows=len(rows), cols=col_count)
+    table.style = "Table Grid"
+    for r_idx, row in enumerate(rows):
+        for c_idx in range(col_count):
+            cell_text = row[c_idx] if c_idx < len(row) else ""
+            p = table.cell(r_idx, c_idx).paragraphs[0]
+            p.paragraph_format.space_after = Pt(1)
+            _apply_run_font(p.add_run(cell_text), 11, bold=(r_idx == 0))
+
+
+def _parse_markdown_table(lines: list[str]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for raw in lines:
+        stripped = raw.strip().strip("|")
+        cells = [c.strip() for c in stripped.split("|")]
+        # Skip separator rows like | --- | :---: |
+        if cells and all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
+            continue
+        if any(cells):
+            rows.append(cells)
+    return rows
+
+
+def markdown_to_docx_bytes(markdown_text: str) -> bytes:
+    """Convert Markdown text (including HTML/Markdown tables) to .docx bytes in memory."""
+    document = _build_markdown_docx_document(markdown_text)
+    buf = BytesIO()
+    document.save(buf)
+    return buf.getvalue()
+
+
+def _build_markdown_docx_document(markdown_text: str) -> Document:
     document = Document()
     section = document.sections[0]
     section.page_width = Mm(210)
@@ -269,26 +355,86 @@ def write_docx(markdown_path: Path, docx_path: Path) -> None:
     normal.font.size = Pt(13)
     normal._element.rPr.rFonts.set(qn("w:eastAsia"), "Times New Roman")
 
-    for raw_line in markdown_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.rstrip()
-        if not line.strip():
+    raw_lines = markdown_text.splitlines()
+    idx = 0
+    total = len(raw_lines)
+
+    while idx < total:
+        line = raw_lines[idx].rstrip()
+        stripped = line.strip()
+        if not stripped:
+            idx += 1
             continue
 
-        if line.startswith("# "):
+        # HTML table block (single-line or multi-line from PaddleOCR-VL-1.8).
+        if "<table" in stripped.lower():
+            table_buf = [stripped]
+            while "</table>" not in table_buf[-1].lower() and idx + 1 < total:
+                idx += 1
+                table_buf.append(raw_lines[idx].strip())
+            parser = _SimpleHTMLTableParser()
+            parser.feed("\n".join(table_buf))
+            _add_word_table(document, parser.rows)
+            idx += 1
+            continue
+
+        # Markdown pipe table block.
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+            md_table_lines = [stripped]
+            while idx + 1 < total:
+                nxt = raw_lines[idx + 1].strip()
+                if nxt.startswith("|") and nxt.endswith("|") and nxt.count("|") >= 2:
+                    md_table_lines.append(nxt)
+                    idx += 1
+                else:
+                    break
+            _add_word_table(document, _parse_markdown_table(md_table_lines))
+            idx += 1
+            continue
+
+        if stripped.startswith("# "):
             paragraph = document.add_heading(level=1)
-            _apply_run_font(paragraph.add_run(line[2:].strip()), 16, bold=True)
+            _apply_run_font(paragraph.add_run(stripped[2:].strip()), 16, bold=True)
+            idx += 1
             continue
 
-        if line.startswith("## "):
+        if stripped.startswith("## "):
             paragraph = document.add_heading(level=2)
-            _apply_run_font(paragraph.add_run(line[3:].strip()), 14, bold=True)
+            _apply_run_font(paragraph.add_run(stripped[3:].strip()), 14, bold=True)
+            idx += 1
             continue
 
-        paragraph = document.add_paragraph()
-        paragraph.paragraph_format.space_after = Pt(2)
-        paragraph.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-        _apply_run_font(paragraph.add_run(line), 13)
+        if stripped.startswith("### "):
+            paragraph = document.add_heading(level=3)
+            _apply_run_font(paragraph.add_run(stripped[4:].strip()), 13, bold=True)
+            idx += 1
+            continue
 
+        center_match = _CENTER_DIV_PATTERN.match(stripped)
+        if center_match:
+            inner = _HTML_TAG_STRIP.sub("", center_match.group(1)).strip()
+            if inner:
+                paragraph = document.add_paragraph()
+                paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                paragraph.paragraph_format.space_after = Pt(2)
+                _apply_run_font(paragraph.add_run(inner), 13)
+            idx += 1
+            continue
+
+        clean_line = _HTML_TAG_STRIP.sub("", line).strip()
+        if clean_line:
+            paragraph = document.add_paragraph()
+            paragraph.paragraph_format.space_after = Pt(2)
+            paragraph.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+            _apply_run_font(paragraph.add_run(clean_line), 13)
+        idx += 1
+
+    return document
+
+
+def write_docx(markdown_path: Path, docx_path: Path) -> None:
+    """Write the cleaned Markdown (including HTML/Markdown tables) as a Word document (.docx)."""
+    document = _build_markdown_docx_document(markdown_path.read_text(encoding="utf-8"))
     document.save(docx_path)
     print(f"[postprocess] Word document saved to: {docx_path}")
 

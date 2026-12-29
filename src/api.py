@@ -1,19 +1,28 @@
 from __future__ import annotations
 
+import base64
+from io import BytesIO
 import logging
 import os
 import tempfile
 import threading
+import zipfile
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import Response
-from PIL import Image, ImageSequence, UnidentifiedImageError
+from fastapi.responses import JSONResponse, Response
+from PIL import Image, UnidentifiedImageError
 
-from src.main import convert_pdf_to_images, process_images
-from src.ollama_correct import correct_markdown_text
-from src.utils import load_settings, setup_logging
+try:
+    from src.main import process_document_file
+    from src.postprocess import markdown_to_docx_bytes
+    from src.utils import load_settings, setup_logging
+except ImportError:
+    from main import process_document_file
+    from postprocess import markdown_to_docx_bytes
+    from utils import load_settings, setup_logging
 
 
 setup_logging()
@@ -22,12 +31,14 @@ LOGGER = logging.getLogger("ocr_api")
 SETTINGS = load_settings()
 API_KEY = os.getenv("API_KEY", "").strip()
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "50")) * 1024 * 1024
-# Each job already fans out many requests to the OCR server.
-JOB_SLOTS = threading.BoundedSemaphore(int(os.getenv("MAX_CONCURRENT_JOBS", "1")))
+JOB_SLOTS = threading.BoundedSemaphore(int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
-app = FastAPI(title="OCR scan to Markdown")
+OutputFormat = Literal["md", "docx", "zip", "both", "json"]
+
+app = FastAPI(title="OCR Document API (Markdown & Layout-Preserving Word)")
 
 
 def _check_api_key(x_api_key: str | None) -> None:
@@ -50,16 +61,14 @@ def _save_upload(upload: UploadFile, target: Path) -> None:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
 
-def _load_pages(path: Path) -> list:
+def _validate_upload_content(path: Path) -> None:
     with path.open("rb") as handle:
         is_pdf = handle.read(5) == b"%PDF-"
-
     if is_pdf:
-        return convert_pdf_to_images(pdf_path=path, poppler_path=SETTINGS["POPPLER_PATH"])
-
+        return
     try:
         with Image.open(path) as image:
-            return [frame.convert("RGB") for frame in ImageSequence.Iterator(image)]
+            image.verify()
     except UnidentifiedImageError:
         raise HTTPException(
             status_code=415,
@@ -67,16 +76,20 @@ def _load_pages(path: Path) -> list:
         ) from None
 
 
-@app.get("/health")
-def health() -> dict:
-    return {"status": "ok"}
+def _build_zip_bundle(md_name: str, markdown_text: str, docx_name: str, docx_bytes: bytes) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(md_name, markdown_text.encode("utf-8"))
+        zf.writestr(docx_name, docx_bytes)
+    return buf.getvalue()
 
 
-@app.post("/ocr")
-def ocr(
-    file: UploadFile = File(..., description="Scanned PDF or image"),
-    correct: bool = Query(True, description="Fix wrong and duplicate words with Ollama"),
-    x_api_key: str | None = Header(default=None),
+def _handle_ocr_request(
+    *,
+    file: UploadFile,
+    output_format: OutputFormat,
+    correct: bool | None,
+    x_api_key: str | None,
 ) -> Response:
     _check_api_key(x_api_key)
 
@@ -85,41 +98,169 @@ def ocr(
     if suffix and suffix != ".pdf" and suffix not in IMAGE_SUFFIXES:
         raise HTTPException(status_code=415, detail=f"Unsupported file type: {suffix}")
 
+    use_correction = (
+        bool(SETTINGS["ENABLE_LLM_CORRECTION"]) if correct is None else bool(correct)
+    )
+    needs_docx = output_format in {"docx", "zip", "both", "json"}
+
     with tempfile.TemporaryDirectory(prefix="ocr_api_") as workdir:
         upload_path = Path(workdir) / f"upload{suffix or '.bin'}"
         _save_upload(file, upload_path)
+        _validate_upload_content(upload_path)
 
         with JOB_SLOTS:
-            LOGGER.info("OCR job started: %s", original_name)
-            pages = _load_pages(upload_path)
-            if not pages:
+            LOGGER.info(
+                "OCR job started: %s (mode=%s, format=%s, correct=%s)",
+                original_name,
+                SETTINGS["OCR_MODE"],
+                output_format,
+                use_correction,
+            )
+            doc_result = process_document_file(
+                upload_path,
+                title=original_name,
+                settings=SETTINGS,
+                enable_llm_correction=use_correction,
+                build_docx=needs_docx,
+            )
+            if doc_result.page_count == 0:
                 raise HTTPException(status_code=422, detail="No pages found in the file")
 
-            markdown = process_images(
-                pages,
-                title=original_name,
-                api_base_url=SETTINGS["PADDLE_API_URL"],
-                model_name=SETTINGS["MODEL_NAME"],
-            )
+    markdown = doc_result.final_markdown if use_correction else doc_result.raw_markdown
+    stem = Path(original_name).stem or "scan"
+    md_name = f"{stem}.md"
+    docx_name = f"{stem}.docx"
+    docx_bytes = doc_result.docx_bytes
+    if needs_docx and docx_bytes is None:
+        docx_bytes = markdown_to_docx_bytes(markdown)
 
-    headers = {"X-Page-Count": str(len(pages)), "X-OCR-Correction": "skipped"}
-    if correct:
-        try:
-            markdown = correct_markdown_text(
-                markdown,
-                host=SETTINGS["OLLAMA_HOST"],
-                model=SETTINGS["OLLAMA_MODEL"],
-            )
-            headers["X-OCR-Correction"] = "applied"
-        except Exception:
-            # Keep the OCR result rather than throwing away minutes of work.
-            LOGGER.exception("Ollama correction failed for %s; returning raw OCR", original_name)
-            headers["X-OCR-Correction"] = "failed"
+    common_headers = {
+        "X-Page-Count": str(doc_result.page_count),
+        "X-OCR-Correction": doc_result.correction_status,
+        "X-OCR-Mode": str(SETTINGS["OCR_MODE"]),
+        "X-OCR-Api-Calls": str(doc_result.api_calls),
+        "X-Elapsed-Seconds": f"{doc_result.total_seconds:.2f}",
+    }
 
-    download_name = f"{Path(original_name).stem or 'scan'}.md"
-    headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(download_name)}"
-    LOGGER.info("OCR job finished: %s (%s pages)", original_name, len(pages))
-    return Response(content=markdown, media_type="text/markdown; charset=utf-8", headers=headers)
+    LOGGER.info(
+        "OCR job finished: %s (%s pages, %.2fs, mode=%s, format=%s, correction=%s)",
+        original_name,
+        doc_result.page_count,
+        doc_result.total_seconds,
+        SETTINGS["OCR_MODE"],
+        output_format,
+        doc_result.correction_status,
+    )
+
+    if output_format == "md":
+        headers = {
+            **common_headers,
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(md_name)}",
+        }
+        return Response(content=markdown, media_type="text/markdown; charset=utf-8", headers=headers)
+
+    if output_format == "docx":
+        headers = {
+            **common_headers,
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(docx_name)}",
+        }
+        return Response(content=docx_bytes or b"", media_type=DOCX_MIME, headers=headers)
+
+    if output_format in {"zip", "both"}:
+        zip_name = f"{stem}_ocr.zip"
+        zip_bytes = _build_zip_bundle(md_name, markdown, docx_name, docx_bytes or b"")
+        headers = {
+            **common_headers,
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(zip_name)}",
+        }
+        return Response(content=zip_bytes, media_type="application/zip", headers=headers)
+
+    # output_format == "json" (returns both Markdown text and Base64-encoded .docx)
+    payload = {
+        "filename": original_name,
+        "page_count": doc_result.page_count,
+        "ocr_mode": str(SETTINGS["OCR_MODE"]),
+        "correction_status": doc_result.correction_status,
+        "elapsed_seconds": round(doc_result.total_seconds, 2),
+        "markdown_filename": md_name,
+        "markdown": markdown,
+        "docx_filename": docx_name,
+        "docx_base64": base64.b64encode(docx_bytes or b"").decode("ascii"),
+    }
+    return JSONResponse(content=payload, headers=common_headers)
+
+
+@app.get("/health")
+def health() -> dict:
+    return {
+        "status": "ok",
+        "ocr_mode": SETTINGS["OCR_MODE"],
+        "pipeline_version": SETTINGS["PADDLE_PIPELINE_VERSION"],
+        "paddle_device": SETTINGS["PADDLE_DEVICE"],
+        "llm_correction_enabled": SETTINGS["ENABLE_LLM_CORRECTION"],
+        "llm_model": SETTINGS["LLM_MODEL"] if SETTINGS["ENABLE_LLM_CORRECTION"] else None,
+        "supported_formats": ["md", "docx", "zip", "both", "json"],
+    }
+
+
+@app.post("/ocr")
+def ocr(
+    file: UploadFile = File(..., description="Scanned PDF or image"),
+    output_format: OutputFormat = Query(
+        default="md",
+        description=(
+            "Output format: 'md' (Markdown file), 'docx' (layout-preserving Word file), "
+            "'zip' or 'both' (ZIP containing both .md and .docx), or 'json' (Markdown + base64 .docx)"
+        ),
+    ),
+    correct: bool | None = Query(
+        default=None,
+        description="Run vLLM post-correction (defaults to ENABLE_LLM_CORRECTION from .env)",
+    ),
+    x_api_key: str | None = Header(default=None),
+) -> Response:
+    return _handle_ocr_request(
+        file=file,
+        output_format=output_format,
+        correct=correct,
+        x_api_key=x_api_key,
+    )
+
+
+@app.post("/ocr/docx")
+def ocr_docx(
+    file: UploadFile = File(..., description="Scanned PDF or image"),
+    correct: bool | None = Query(
+        default=None,
+        description="Run vLLM post-correction (defaults to ENABLE_LLM_CORRECTION from .env)",
+    ),
+    x_api_key: str | None = Header(default=None),
+) -> Response:
+    """Shortcut endpoint returning a PDF-layout-preserving Word (.docx) file directly."""
+    return _handle_ocr_request(
+        file=file,
+        output_format="docx",
+        correct=correct,
+        x_api_key=x_api_key,
+    )
+
+
+@app.post("/ocr/both")
+def ocr_both(
+    file: UploadFile = File(..., description="Scanned PDF or image"),
+    correct: bool | None = Query(
+        default=None,
+        description="Run vLLM post-correction (defaults to ENABLE_LLM_CORRECTION from .env)",
+    ),
+    x_api_key: str | None = Header(default=None),
+) -> Response:
+    """Shortcut endpoint returning a ZIP archive containing both .md and layout-preserving .docx."""
+    return _handle_ocr_request(
+        file=file,
+        output_format="zip",
+        correct=correct,
+        x_api_key=x_api_key,
+    )
 
 
 if __name__ == "__main__":

@@ -1,16 +1,19 @@
-pdf2image==1.17.0
-requests==2.32.3
-python-dotenv==1.0.1
-openai==1.76.2
-transformers==4.51.3
-sentencepiece==0.2.2
-# CPU wheels from PyPI cannot see the GPU. Install the CUDA build instead:
-#   pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cu130
-torch==2.9.0
-ftfy==6.3.1
-opencv-python-headless==4.11.0.86
-python-docx==1.1.2
-ollama==0.6.1
-fastapi==0.115.12
-uvicorn==0.34.2
-python-multipart==0.0.20
+--extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
+
+# PaddlePaddle GPU (CUDA 12.9 — supports RTX 5090 Blackwell sm_120 & RTX 30/40 series, Python 3.12)
+paddlepaddle-gpu==3.3.1
+paddleocr[doc-parser]>=3.8.0
+
+# Core OCR, PDF, Image & Post-processing
+pdf2image>=1.17.0
+requests>=2.32.3
+python-dotenv>=1.0.1
+ftfy>=6.3.1
+opencv-python-headless>=4.10.0
+python-docx>=1.1.2
+
+# HTTP API & Verification
+fastapi>=0.115.12
+uvicorn>=0.34.2
+python-multipart>=0.0.20
+httpx>=0.28.0
