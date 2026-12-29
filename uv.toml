@@ -1,0 +1,3 @@
+# Allow uv to check both PyPI and PaddlePaddle's cu129 extra index when
+# resolving packages that exist on both indexes (e.g. paddlepaddle-gpu).
+index-strategy = "unsafe-best-match"

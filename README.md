@@ -104,8 +104,11 @@ python --version   # xác nhận Python 3.12.x
 
 **Máy có GPU NVIDIA (RTX 5090 / RTX 4090 / RTX 3050...):**
 ```bash
-# Dùng uv (khuyên dùng — rất nhanh):
+# Dùng uv (khuyên dùng — rất nhanh; uv.toml trong repo đã bật sẵn unsafe-best-match):
 uv pip install --python .venv/bin/python -r requirements.txt
+
+# (Hoặc truyền cờ trực tiếp nếu chạy từ thư mục khác):
+uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements.txt
 
 # Hoặc dùng pip chuẩn:
 .venv/bin/pip install -r requirements.txt
